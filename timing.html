@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Style model timings</title>
+<style>
+:root { color-scheme: light dark; --line: #8884; --muted: #777; }
+body { font: 16px/1.45 system-ui, sans-serif; margin: 0 auto; max-width: 40rem;
+  padding: 1.25rem 1rem 3rem; }
+h1 { font-size: 1.3rem; margin: 0 0 .25rem; }
+p { margin: .5rem 0; }
+button { font: inherit; font-weight: 600; width: 100%; min-height: 48px;
+  margin: .75rem 0; border: 0; border-radius: 8px; background: #1f5fc4;
+  color: #fff; }
+button:disabled { opacity: .5; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; padding: .5rem .25rem; vertical-align: top;
+  border-bottom: 1px solid var(--line); }
+th { font-size: .85rem; color: var(--muted); }
+td:not(:first-child), th:not(:first-child) { text-align: right;
+  white-space: nowrap; font-variant-numeric: tabular-nums; }
+small { display: block; color: var(--muted); }
+table th:not(:first-child) { white-space: normal; vertical-align: bottom; }
+h2 { font-size: 1rem; margin: 1.25rem 0 .25rem; }
+#bar { width: 40px; height: 4px; border-radius: 2px; background: #1f5fc4; }
+button { touch-action: manipulation; user-select: none; }
+pre { white-space: pre-wrap; word-break: break-word; font-size: .75rem;
+  color: var(--muted); }
+</style>
+</head>
+<body>
+<h1>Style model timings</h1>
+<p>This times how long it takes to work out every style on a screen after a
+change of theme. Keep the page in front until it's done.</p>
+<div id="bar"></div>
+<button id="start" disabled>Loading</button>
+<p id="status" role="status"></p>
+<div id="tables"></div>
+<pre id="raw"></pre>
+<script>
+const cold = (is_old, regions, n) => {
+  Module._choose_reference(is_old);
+  return Module._time_cold(1, regions, n);
+};
+const works = [
+  { id: 'small', name: '42 styles', call: n => cold(0, 0, n) },
+  { id: 'large', name: '294 styles', call: n => cold(0, 6, n) },
+  { id: 'old', name: '294, old way', call: n => cold(1, 6, n) },
+  { id: 'plain', name: 'Plain math',
+    call: n => Module._time_arithmetic(n) },
+];
+const situations = [
+  { id: 'many', name: 'Over and over' },
+  { id: 'frame', name: 'During an animation' },
+  { id: 'tap', name: 'Right after a tap' },
+  { id: 'pause', name: 'Out of nowhere', note: 'nothing else going on' },
+];
+// what Chrome took on a desktop, in microseconds
+const desktop = {
+  small_many: 48, large_many: 400, old_many: 800, plain_many: 168,
+  small_frame: 150, large_frame: 640, old_frame: 1070, plain_frame: 183,
+  small_tap: 75, large_tap: 750, old_tap: 1170, plain_tap: 175,
+  small_pause: 430, large_pause: 740, old_pause: 1220, plain_pause: 208,
+};
+const $ = id => document.getElementById(id);
+const pause = ms => new Promise(r => setTimeout(r, ms));
+const frame = () => new Promise(r => requestAnimationFrame(r));
+const median = a => [...a].sort((x, y) => x - y)[a.length >> 1];
+const mean = a => a.reduce((x, y) => x + y, 0) / a.length;
+const text = us => us === undefined ? '' : us < 100
+  ? us.toPrecision(2) + ' us' : (us / 1000).toFixed(2) + ' ms';
+
+function show(results) {
+  const table = (title, r) => `<h2>${title}</h2><table><thead><tr><th></th>` +
+    works.map(w => `<th>${w.name}</th>`).join('') + '</tr></thead><tbody>' +
+    situations.map(s => `<tr><td>${s.name}` +
+      (s.note ? `<small>${s.note}</small>` : '') + '</td>' +
+      works.map(w => `<td>${text(r[w.id + '_' + s.id])}</td>`).join('') +
+      '</tr>').join('') + '</tbody></table>';
+  $('tables').innerHTML = table('Here', results) +
+    table('A desktop, for comparison', desktop);
+}
+
+// (Emscripten's script has globals of its own, including `run`.)
+async function measureMany(w) {
+  // Find out how many runs take a quarter of a second.
+  let n = 1;
+  for (;;) {
+    const t0 = performance.now();
+    w.call(n);
+    const t = performance.now() - t0;
+    if (t > 40) {
+      n = Math.ceil(n * 250 / t);
+      break;
+    }
+    n *= 4;
+  }
+  const times = [];
+  for (let i = 0; i < 5; ++i) {
+    await pause(20);
+    times.push(w.call(n));
+  }
+  return median(times);
+}
+
+// Run each kind of work once at a time, with six frames of an animation in
+// between.
+async function measureFrames(results) {
+  const times = works.map(() => []);
+  let x = 0;
+  const step = async () => {
+    await frame();
+    $('bar').style.transform = `translateX(${(x += 2) % 200}px)`;
+  };
+  for (let i = 0; i < 60; ++i) await step();
+  for (let i = 0; i < 12 * works.length; ++i) {
+    times[i % works.length].push(works[i % works.length].call(1));
+    for (let j = 0; j < 6; ++j) await step();
+  }
+  works.forEach((w, i) => results[w.id + '_frame'] = mean(times[i]));
+}
+
+// Run each kind of work once for each tap.
+async function measureTaps(results) {
+  const times = works.map(() => []);
+  const total = 4 * works.length;
+  const button = $('start');
+  button.disabled = false;
+  await new Promise(done => {
+    let i = 0;
+    const say = () => button.textContent = `Tap me slowly (${total - i} left)`;
+    say();
+    button.onpointerdown = () => {
+      times[i % works.length].push(works[i % works.length].call(1));
+      ++i;
+      say();
+      if (i === total) {
+        button.onpointerdown = null;
+        done();
+      }
+    };
+  });
+  button.disabled = true;
+  works.forEach((w, i) => results[w.id + '_tap'] = mean(times[i]));
+}
+
+async function main() {
+  $('start').onclick = null;
+  $('start').disabled = true;
+  const results = {};
+  let hidden = document.hidden;
+  const watch = () => { hidden = true; };
+  document.addEventListener('visibilitychange', watch);
+  const say = t => { $('status').textContent = t; show(results); };
+  say('Waiting for things to settle');
+  await pause(500);
+  for (const w of works) {
+    say(`Out of nowhere: ${w.name}`);
+    const times = [];
+    for (let i = 0; i < 8; ++i) {
+      await pause(250);
+      times.push(w.call(1));
+    }
+    results[w.id + '_pause'] = mean(times);
+  }
+  say('During an animation');
+  await measureFrames(results);
+  for (const w of works) {
+    say(`Over and over: ${w.name}`);
+    await pause(50);
+    results[w.id + '_many'] = await measureMany(w);
+  }
+  say('Now tap the button, about once a second.');
+  await measureTaps(results);
+  document.removeEventListener('visibilitychange', watch);
+  const report = { version: 3, results, hidden, agent: navigator.userAgent,
+    cores: navigator.hardwareConcurrency };
+  $('raw').textContent = JSON.stringify(report);
+  let sent = false;
+  try {
+    const r = await fetch('result', { method: 'POST',
+      body: JSON.stringify(report) });
+    sent = r.ok;
+  } catch (e) {}
+  say((hidden
+    ? 'The page was hidden along the way, so run it again. ' : 'Done. ') +
+    (sent ? 'The results were sent to the computer.'
+          : "The results couldn't be sent. Copy the text below instead."));
+  $('start').textContent = 'Run again';
+  $('start').disabled = false;
+  // (The last tap would also count as a click.)
+  setTimeout(() => { $('start').onclick = main; }, 500);
+}
+
+$('start').onclick = main;
+show({});
+var Module = {
+  onRuntimeInitialized() {
+    $('start').textContent = 'Start';
+    $('start').disabled = false;
+  },
+};
+</script>
+{{{ SCRIPT }}}
+</body>
+</html>
